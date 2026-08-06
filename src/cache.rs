@@ -1,68 +1,43 @@
 use std::{
-    collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
 };
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use sha3::{Digest, Keccak256};
 use yakvdb::api::tree::Tree;
 use yakvdb::api::{KV, Store};
 
+const EMPTY: &str = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
+
 pub struct Cache {
     dir: PathBuf,
-    balance_db: KV,
-    nonce_db: KV,
-    storage_dbs: RwLock<HashMap<String, Arc<KV>>>,
+    storage: KV,
+    account: KV,
 }
 
 impl Drop for Cache {
     fn drop(&mut self) {
-        let _ = self.balance_db.flush();
-        let _ = self.nonce_db.flush();
-        let dbs = self.storage_dbs.read().unwrap();
-        for db in dbs.values() {
-            let _ = db.flush();
-        }
+        let _ = self.storage.flush();
+        let _ = self.account.flush();        
     }
 }
 
 impl Cache {
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        std::fs::create_dir_all(dir.join("storage"))?;
+        std::fs::create_dir_all(dir.join("block"))?;
         std::fs::create_dir_all(dir.join("code"))?;
-        std::fs::create_dir_all(dir.join("blocks"))?;
-        std::fs::create_dir_all(dir.join("txs"))?;
+        std::fs::create_dir_all(dir.join("tx"))?;
 
-        let balance_db = open_or_create_kv(&dir.join("balance.yak"))?;
-        let nonce_db = open_or_create_kv(&dir.join("nonce.yak"))?;
+        let storage = open_or_create_kv(&dir.join("storage.yak"))?;
+        let account = open_or_create_kv(&dir.join("account.yak"))?;
 
         Ok(Self {
             dir: dir.to_path_buf(),
-            balance_db,
-            nonce_db,
-            storage_dbs: RwLock::new(HashMap::new()),
+            storage,
+            account,
         })
-    }
-
-    fn storage_db(&self, address: &str) -> anyhow::Result<Arc<KV>> {
-        let addr = normalize_hex(address);
-        {
-            let dbs = self.storage_dbs.read().unwrap();
-            if let Some(db) = dbs.get(&addr) {
-                return Ok(Arc::clone(db));
-            }
-        }
-        let path = self.dir.join("storage").join(format!("{addr}.yak"));
-        let mut dbs = self.storage_dbs.write().unwrap();
-        if let Some(db) = dbs.get(&addr) {
-            Ok(Arc::clone(db))
-        } else {
-            let db = Arc::new(open_or_create_kv(&path)?);
-            dbs.insert(addr, Arc::clone(&db));
-            Ok(db)
-        }
     }
 
     pub fn get_storage_at(
@@ -71,9 +46,8 @@ impl Cache {
         slot: &str,
         block: &str,
     ) -> anyhow::Result<Option<String>> {
-        let db = self.storage_db(address)?;
-        let key = storage_key(slot, block);
-        Ok(db.lookup(&key)?.map(|v| encode_data32(&v)))
+        let key = storage_key(address, slot, block);
+        Ok(self.storage.lookup(&key)?.map(|v| encode_data32(&v)))
     }
 
     pub fn put_storage_at(
@@ -83,55 +57,70 @@ impl Cache {
         block: &str,
         value: &str,
     ) -> anyhow::Result<()> {
-        let db = self.storage_db(address)?;
-        let key = storage_key(slot, block);
-        db.insert(&key, &pad32(value))?;
+        let key = storage_key(address, slot, block);
+        self.storage.insert(&key, &pad32(value))?;
         Ok(())
     }
 
     pub fn get_balance(&self, address: &str, block: &str) -> anyhow::Result<Option<String>> {
-        let key = address_block_key(address, block);
-        Ok(self.balance_db.lookup(&key)?.map(|v| encode_quantity(&v)))
+        let key = account_key(address, b'B', block);
+        Ok(self.account.lookup(&key)?.map(|v| encode_quantity(&v)))
     }
 
     pub fn put_balance(&self, address: &str, block: &str, value: &str) -> anyhow::Result<()> {
-        let key = address_block_key(address, block);
-        self.balance_db.insert(&key, &decode_hex_compact(value))?;
+        let key = account_key(address, b'B', block);
+        self.account.insert(&key, &decode_hex_compact(value))?;
         Ok(())
     }
 
     pub fn get_tx_count(&self, address: &str, block: &str) -> anyhow::Result<Option<String>> {
-        let key = address_block_key(address, block);
-        Ok(self.nonce_db.lookup(&key)?.map(|v| encode_quantity(&v)))
+        let key = account_key(address, b'N', block);
+        Ok(self.account.lookup(&key)?.map(|v| encode_quantity(&v)))
     }
 
     pub fn put_tx_count(&self, address: &str, block: &str, value: &str) -> anyhow::Result<()> {
-        let key = address_block_key(address, block);
-        self.nonce_db.insert(&key, &decode_hex_compact(value))?;
+        let key = account_key(address, b'N', block);
+        self.account.insert(&key, &decode_hex_compact(value))?;
         Ok(())
     }
 
-    pub fn get_code(&self, address: &str) -> anyhow::Result<Option<String>> {
-        let addr = normalize_hex(address);
-        let path = self.dir.join("code").join(format!("{addr}.bin.tgz"));
+    pub fn get_code(&self, address: &str, block: &str) -> anyhow::Result<Option<String>> {
+        let key = account_key(address, b'C', block);
+        let hash = match self.account.lookup(&key)? {
+            None => return Ok(None),
+            Some(hash) => encode_data32(&hash),
+        };
+        if hash == EMPTY {
+            return Ok(Some("0x".to_string()));
+        }
+        let hash = normalize_hex(&hash);
+        let path = self.dir.join("code").join(format!("{hash}.hex.tgz"));
         read_gz_string(&path)
     }
 
-    pub fn put_code(&self, address: &str, hex_code: &str) -> anyhow::Result<()> {
-        let addr = normalize_hex(address);
-        let path = self.dir.join("code").join(format!("{addr}.bin.tgz"));
-        write_gz_string(&path, hex_code)
+    pub fn put_code(&self, address: &str, code: &str, block: &str) -> anyhow::Result<()> {
+        let decoded = decode_hex_raw(code);
+        let hash = keccak256(&decoded);
+
+        let key = account_key(address, b'C', block);
+        self.account.insert(&key, &hash)?;
+        if decoded.is_empty() {
+            return Ok(());
+        }
+        let hash = hex::encode(hash);
+        let path = self.dir.join("code").join(format!("{hash}.hex.tgz"));
+        write_gz_string(&path, code)
     }
 
     pub fn get_block_by_hash(&self, hash: &str) -> anyhow::Result<Option<String>> {
         let h = normalize_hex(hash);
-        let path = self.dir.join("blocks").join(format!("{h}.json.tgz"));
+        let path = self.dir.join("block").join(format!("{h}.json.tgz"));
         read_gz_string(&path)
     }
 
     pub fn put_block(&self, hash: &str, number: &str, json: &str) -> anyhow::Result<()> {
         let h = normalize_hex(hash);
-        let blocks_dir = self.dir.join("blocks");
+        let blocks_dir = self.dir.join("block");
         let hash_path = blocks_dir.join(format!("{h}.json.tgz"));
         write_gz_string(&hash_path, json)?;
 
@@ -148,45 +137,47 @@ impl Cache {
 
     pub fn get_block_by_number(&self, number: &str) -> anyhow::Result<Option<String>> {
         let num = normalize_hex(number);
-        let path = self.dir.join("blocks").join(&num);
+        let path = self.dir.join("block").join(&num);
         read_gz_string(&path)
     }
 
     pub fn get_tx(&self, hash: &str) -> anyhow::Result<Option<String>> {
         let h = normalize_hex(hash);
-        let path = self.dir.join("txs").join(format!("{h}.json.tgz"));
+        let path = self.dir.join("tx").join(format!("{h}.json.tgz"));
         read_gz_string(&path)
     }
 
     pub fn put_tx(&self, hash: &str, json: &str) -> anyhow::Result<()> {
         let h = normalize_hex(hash);
-        let path = self.dir.join("txs").join(format!("{h}.json.tgz"));
+        let path = self.dir.join("tx").join(format!("{h}.json.tgz"));
         write_gz_string(&path, json)
     }
 
     pub fn get_receipt(&self, hash: &str) -> anyhow::Result<Option<String>> {
         let h = normalize_hex(hash);
-        let path = self.dir.join("txs").join(format!("{h}.receipt.json.tgz"));
+        let path = self.dir.join("tx").join(format!("{h}.receipt.json.tgz"));
         read_gz_string(&path)
     }
 
     pub fn put_receipt(&self, hash: &str, json: &str) -> anyhow::Result<()> {
         let h = normalize_hex(hash);
-        let path = self.dir.join("txs").join(format!("{h}.receipt.json.tgz"));
+        let path = self.dir.join("tx").join(format!("{h}.receipt.json.tgz"));
         write_gz_string(&path, json)
     }
 }
 
-fn storage_key(slot: &str, block: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(40);
+fn storage_key(address: &str, slot: &str, block: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(60);
+    key.extend_from_slice(&pad20(address));
     key.extend_from_slice(&pad32(slot));
     key.extend_from_slice(&pad8(block));
     key
 }
 
-fn address_block_key(address: &str, block: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(28);
+fn account_key(address: &str, tag: u8, block: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(29);
     key.extend_from_slice(&pad20(address));
+    key.push(tag);
     key.extend_from_slice(&pad8(block));
     key
 }
@@ -248,6 +239,25 @@ fn decode_hex_compact(s: &str) -> Vec<u8> {
         clean.to_string()
     };
     hex::decode(&even).unwrap_or_else(|_| vec![0])
+}
+
+fn decode_hex_raw(s: &str) -> Vec<u8> {
+    let clean = s.trim_start_matches("0x");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let even = if !clean.len().is_multiple_of(2) {
+        format!("0{clean}")
+    } else {
+        clean.to_string()
+    };
+    hex::decode(&even).unwrap_or_default()
+}
+
+fn keccak256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Keccak256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
 }
 
 fn encode_quantity(bytes: &[u8]) -> String {
@@ -316,6 +326,44 @@ mod tests {
                 "roundtrip failed addr={addr} slot={slot}"
             );
         }
+    }
+
+    #[test]
+    fn test_keccak256_of_empty() {
+        assert_eq!(encode_data32(&keccak256(&[])), EMPTY);
+    }
+
+    #[test]
+    fn test_code_roundtrip() {
+        let dir = std::path::PathBuf::from("target/test-cache-code");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+
+        let addr = "0x1f98431c8ad98523631ae4a59f267346ea31f984";
+        let block = "0x17599f9";
+        let code = "0x6080604052348015600f57600080fd5b50";
+
+        assert_eq!(cache.get_code(addr, block).unwrap(), None);
+
+        cache.put_code(addr, code, block).unwrap();
+        assert_eq!(cache.get_code(addr, block).unwrap().as_deref(), Some(code));
+
+        // content-addressed: file is named after keccak256 of the decoded bytes
+        let hash = hex::encode(keccak256(&decode_hex_raw(code)));
+        assert!(dir.join("code").join(format!("{hash}.hex.tgz")).exists());
+    }
+
+    #[test]
+    fn test_empty_code_roundtrip() {
+        let dir = std::path::PathBuf::from("target/test-cache-code-empty");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::open(&dir).unwrap();
+
+        let addr = "0xf38521f130fccf29db1961597bc5d2b60f995f85";
+        let block = "0x17599f9";
+
+        cache.put_code(addr, "0x", block).unwrap();
+        assert_eq!(cache.get_code(addr, block).unwrap().as_deref(), Some("0x"));
     }
 
     #[test]

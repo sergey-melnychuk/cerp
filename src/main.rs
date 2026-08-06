@@ -257,16 +257,16 @@ async fn handle_jsonrpc(
             .await
         }
         "eth_getCode" => {
-            let (Some(address), Some(_block)) = (p(0), p(1)) else {
+            let (Some(address), Some(block)) = (p(0), p(1)) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(code)) = state.cache.get_code(address) {
+            if let Ok(Some(code)) = state.cache.get_code(address, block) {
                 info!(method, address, "Cache hit");
                 return jsonrpc_ok(&id, json!(code));
             }
             cache_miss_and_forward(&state, method, body, &id, |result| {
                 if let Some(code) = result.as_str() {
-                    let _ = state.cache.put_code(address, code);
+                    let _ = state.cache.put_code(address, code, block);
                 }
             })
             .await
