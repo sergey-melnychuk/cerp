@@ -206,21 +206,22 @@ async fn handle_jsonrpc(
 
     let arr = params.as_array();
     let p = |i: usize| arr.and_then(|a| a.get(i)).and_then(|v| v.as_str());
+    let cache = &state.cache;
 
     match method {
         "eth_getStorageAt" => {
             let (Some(address), Some(slot), Some(block)) = (p(0), p(1), p(2)) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(val)) = state.cache.get_storage_at(address, slot, block) {
+            if let Ok(Some(val)) = state.cache.get_storage_at(address, slot, block).await {
                 info!(method, address, slot, block, "Cache hit");
                 return jsonrpc_ok(&id, json!(val));
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 let val = result.as_str().unwrap_or(
                     "0x0000000000000000000000000000000000000000000000000000000000000000",
                 );
-                if let Err(e) = state.cache.put_storage_at(address, slot, block, val) {
+                if let Err(e) = cache.put_storage_at(address, slot, block, val).await {
                     error!(method, address, slot, block, error=%e, "Cache put failed");
                 }
             })
@@ -230,13 +231,13 @@ async fn handle_jsonrpc(
             let (Some(address), Some(block)) = (p(0), p(1)) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(val)) = state.cache.get_balance(address, block) {
+            if let Ok(Some(val)) = state.cache.get_balance(address, block).await {
                 info!(method, address, block, "Cache hit");
                 return jsonrpc_ok(&id, json!(val));
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if let Some(val) = result.as_str() {
-                    let _ = state.cache.put_balance(address, block, val);
+                    let _ = cache.put_balance(address, block, val).await;
                 }
             })
             .await
@@ -245,13 +246,13 @@ async fn handle_jsonrpc(
             let (Some(address), Some(block)) = (p(0), p(1)) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(val)) = state.cache.get_tx_count(address, block) {
+            if let Ok(Some(val)) = state.cache.get_tx_count(address, block).await {
                 info!(method, address, block, "Cache hit");
                 return jsonrpc_ok(&id, json!(val));
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if let Some(val) = result.as_str() {
-                    let _ = state.cache.put_tx_count(address, block, val);
+                    let _ = cache.put_tx_count(address, block, val).await;
                 }
             })
             .await
@@ -260,13 +261,13 @@ async fn handle_jsonrpc(
             let (Some(address), Some(block)) = (p(0), p(1)) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(code)) = state.cache.get_code(address, block) {
+            if let Ok(Some(code)) = state.cache.get_code(address, block).await {
                 info!(method, address, "Cache hit");
                 return jsonrpc_ok(&id, json!(code));
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if let Some(code) = result.as_str() {
-                    let _ = state.cache.put_code(address, code, block);
+                    let _ = cache.put_code(address, code, block).await;
                 }
             })
             .await
@@ -275,19 +276,19 @@ async fn handle_jsonrpc(
             let Some(hash) = p(0) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(json_str)) = state.cache.get_block_by_hash(hash) {
+            if let Ok(Some(json_str)) = state.cache.get_block_by_hash(hash).await {
                 info!(method, hash, "Cache hit");
                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                     return jsonrpc_ok(&id, val);
                 }
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if let Some(obj) = result.as_object() {
                     let block_hash = obj.get("hash").and_then(|v| v.as_str());
                     let block_number = obj.get("number").and_then(|v| v.as_str());
                     if let (Some(h), Some(n)) = (block_hash, block_number) {
-                        let json_str = serde_json::to_string(result).unwrap_or_default();
-                        let _ = state.cache.put_block(h, n, &json_str);
+                        let json_str = serde_json::to_string(&result).unwrap_or_default();
+                        let _ = cache.put_block(h, n, &json_str).await;
                     }
                 }
             })
@@ -297,19 +298,19 @@ async fn handle_jsonrpc(
             let Some(number) = p(0) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(json_str)) = state.cache.get_block_by_number(number) {
+            if let Ok(Some(json_str)) = state.cache.get_block_by_number(number).await {
                 info!(method, number, "Cache hit");
                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                     return jsonrpc_ok(&id, val);
                 }
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if let Some(obj) = result.as_object() {
                     let block_hash = obj.get("hash").and_then(|v| v.as_str());
                     let block_number = obj.get("number").and_then(|v| v.as_str());
                     if let (Some(h), Some(n)) = (block_hash, block_number) {
-                        let json_str = serde_json::to_string(result).unwrap_or_default();
-                        let _ = state.cache.put_block(h, n, &json_str);
+                        let json_str = serde_json::to_string(&result).unwrap_or_default();
+                        let _ = cache.put_block(h, n, &json_str).await;
                     }
                 }
             })
@@ -319,16 +320,16 @@ async fn handle_jsonrpc(
             let Some(hash) = p(0) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(json_str)) = state.cache.get_tx(hash) {
+            if let Ok(Some(json_str)) = state.cache.get_tx(hash).await {
                 info!(method, hash, "Cache hit");
                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                     return jsonrpc_ok(&id, val);
                 }
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if !result.is_null() {
-                    let json_str = serde_json::to_string(result).unwrap_or_default();
-                    let _ = state.cache.put_tx(hash, &json_str);
+                    let json_str = serde_json::to_string(&result).unwrap_or_default();
+                    let _ = cache.put_tx(hash, &json_str).await;
                 }
             })
             .await
@@ -337,16 +338,16 @@ async fn handle_jsonrpc(
             let Some(hash) = p(0) else {
                 return forward_and_respond(&state, body).await;
             };
-            if let Ok(Some(json_str)) = state.cache.get_receipt(hash) {
+            if let Ok(Some(json_str)) = state.cache.get_receipt(hash).await {
                 info!(method, hash, "Cache hit");
                 if let Ok(val) = serde_json::from_str::<Value>(&json_str) {
                     return jsonrpc_ok(&id, val);
                 }
             }
-            cache_miss_and_forward(&state, method, body, &id, |result| {
+            cache_miss_and_forward(&state, method, body, &id, |result| async move {
                 if !result.is_null() {
-                    let json_str = serde_json::to_string(result).unwrap_or_default();
-                    let _ = state.cache.put_receipt(hash, &json_str);
+                    let json_str = serde_json::to_string(&result).unwrap_or_default();
+                    let _ = cache.put_receipt(hash, &json_str).await;
                 }
             })
             .await
@@ -355,13 +356,16 @@ async fn handle_jsonrpc(
     }
 }
 
-async fn cache_miss_and_forward(
+async fn cache_miss_and_forward<Fut>(
     state: &AppState,
     method: &str,
     body: Value,
     id: &Value,
-    on_result: impl FnOnce(&Value),
-) -> axum::response::Response {
+    on_result: impl FnOnce(Value) -> Fut,
+) -> axum::response::Response
+where
+    Fut: std::future::Future<Output = ()>,
+{
     if state.offline {
         warn!(method, "Cache miss (offline mode)");
         return jsonrpc_err(id, -32001, "Server running in offline mode");
@@ -370,9 +374,9 @@ async fn cache_miss_and_forward(
         Ok(resp) => {
             warn!(request=%method, result=?resp.get("result"), "Cache miss");
             if resp.get("error").is_none()
-                && let Some(result) = resp.get("result")
+                && let Some(result) = resp.get("result").cloned()
             {
-                on_result(result);
+                on_result(result).await;
             }
             (StatusCode::OK, Json(resp)).into_response()
         }
